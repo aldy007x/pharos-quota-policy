@@ -1,0 +1,9 @@
+# secrets — never committed (submission requirement: zero private keys / .env in repo)
+.keys/
+.env
+.env.*
+
+# foundry build artifacts
+out/
+cache/
+broadcast/
