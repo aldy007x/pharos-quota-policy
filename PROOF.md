@@ -23,6 +23,15 @@ Started: 2026-12-07 (WIB). Track: (a) Custom willPay Policy Contract. Network: P
 - Atlantic RPC is unreachable from this sandbox (timeouts, see probe above), so no on-chain funding/deploy step can run from here yet regardless of faucet.
 - No public self-serve web/API faucet for Atlantic was identified in the pack-independent phase; Pharos testnet faucets historically run through the Pharos Discord / community channels, which require Aldiyawan's own Discord account action. BLOCKER for the deploy phase (exact step): (1) re-probe Atlantic RPC reachability from an environment that can reach atlantic.dplabs-internal.com; (2) fund deployer 0x96B321c31C38C3aC24480952c587C2938c191CC5 via the Pharos Discord faucet (his account) or any official Atlantic faucet the address pack names; (3) the assigned Account A/B + willPay spec still come from the address pack.
 
+## Re-probe + repo fill-in (2026-12-08, after Aldiyawan's go-ahead)
+- PROOF.md repo section filled in (repo URL + initial commit 6d9c3e5) and pushed; see Repo section below. Follow-up commit: 5c5496ae07c761d7a9c5b386095816249bebb005.
+- Pushed tree re-verified clean: tracked files contain no `.keys/`, no `.env`, and zero 64-hex key strings outside the vendored forge-std lib (which holds none of ours).
+- **Atlantic RPC NOW REACHABLE from the sandbox** (changed since 2026-12-07): `eth_chainId` → 0xa8231 = 688689 ✓; `eth_blockNumber` → 0x20974d7 (34,168,279 at probe time). Explorer https://atlantic.pharosscan.xyz → HTTP 200.
+- Deployer balance on Atlantic: **0** (eth_getBalance = 0x0) — deployer still unfunded.
+- Address pack: **still NOT arrived** — no ~/workspace/pharos/ADDRESS-PACK.md as of 2026-12-08 ~14:10 WIB. No assigned Account A/B, no real willPay spec yet.
+- `forge test` re-run 2026-12-08: 13 passed; 0 failed; 0 skipped. Deploy script (script/Deploy.s.sol) ready; key via DEPLOYER_PRIVATE_KEY env only.
+- **Remaining blockers for the on-chain phase (exact):** (1) address pack must arrive (assigned Account A/B + willPay spec — without Account B there is no control tx and no boundary proofs); (2) deployer 0x96B321c31C38C3aC24480952c587C2938c191CC5 must be funded on Atlantic (Pharos Discord faucet via Aldiyawan's account, or whatever faucet the pack names). RPC reachability is no longer a blocker.
+
 ## Repo
 - Public repository: https://github.com/aldy007x/pharos-quota-policy
 - Initial public commit: 6d9c3e5b85aae8f93f0d5cf415efd5bbc70d6b7a ("QuotaPolicy: quota-protected gas-sponsorship policy for Pharos Atlantic")
