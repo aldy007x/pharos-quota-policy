@@ -24,4 +24,6 @@ Started: 2026-12-07 (WIB). Track: (a) Custom willPay Policy Contract. Network: P
 - No public self-serve web/API faucet for Atlantic was identified in the pack-independent phase; Pharos testnet faucets historically run through the Pharos Discord / community channels, which require Aldiyawan's own Discord account action. BLOCKER for the deploy phase (exact step): (1) re-probe Atlantic RPC reachability from an environment that can reach atlantic.dplabs-internal.com; (2) fund deployer 0x96B321c31C38C3aC24480952c587C2938c191CC5 via the Pharos Discord faucet (his account) or any official Atlantic faucet the address pack names; (3) the assigned Account A/B + willPay spec still come from the address pack.
 
 ## Repo
-- (filled in after push)
+- Public repository: https://github.com/aldy007x/pharos-quota-policy
+- Initial public commit: 6d9c3e5b85aae8f93f0d5cf415efd5bbc70d6b7a ("QuotaPolicy: quota-protected gas-sponsorship policy for Pharos Atlantic")
+- Tree verified clean at push: no `.keys/`, no `.env`, zero private keys in the repo (submission requirement). The throwaway deployer key exists only in the local `.keys/` directory (mode 600, gitignored).
