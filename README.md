@@ -9,10 +9,14 @@ Testnet** (chainID 688689), built for the
 
 ## What this is
 
-`QuotaPolicy` is the policy brain a gas sponsor (paymaster / relayer) consults
-before paying gas on behalf of an account, and debits after paying. It turns
-"we sponsor your gas" into "we sponsor your gas **up to a hard, on-chain
-quota**", so a sponsored account can never drain the sponsor:
+`QuotaPolicy` is a real Atlantic 0x53 payer: it implements
+`ISponsor.willPay(PaymentContext)` (selector `0x1e0cf379`) from the starter
+kit's `QuotaGuardSponsorTemplate`, deterministically (no `block.timestamp` /
+`block.number`, no external calls), with full SponsorRegistry lifecycle
+wrappers (`setMaxGasPrice`, `lockFor`, `withdraw`, `claim`, `receive()`).
+Deployed on Atlantic at `0xcd3554020e6d2ebb9172978e5c103055977594ab` with a
+10 gwei cap set on-chain. It turns "we sponsor your gas" into "we sponsor
+your gas **up to a hard, on-chain quota**":
 
 | Protection | How it works |
 | --- | --- |

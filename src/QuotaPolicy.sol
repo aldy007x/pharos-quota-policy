@@ -1,206 +1,193 @@
-// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.26;
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity ^0.8.20;
 
-import {IQuotaPolicy} from "./IQuotaPolicy.sol";
+import {ISponsor, ISponsorRegistry} from "./ISponsor.sol";
 
-/// @title QuotaPolicy — quota-protected gas-sponsorship policy (Pharos Atlantic Testnet)
-/// @notice Implements the challenge model: "activate once, run gasless afterwards".
-///         An account activates exactly once (its one self-paid control transaction);
-///         after that a sponsor may cover its gas — but every sponsorship must pass
-///         this policy on-chain:
-///           1. the account is activated,
-///           2. the target contract is allowlisted (optionally restricted to
-///              specific function selectors),
-///           3. the amount is within the per-transaction cap,
-///           4. the amount fits the account's remaining per-period quota.
-///         Spend is debited on-chain by {recordSpend}, so quota protection is
-///         provable from chain state and the Sponsored event history — including
-///         at the boundary: a spend that lands exactly on the cap succeeds, the
-///         next wei is refused with Refusal.QuotaExhausted.
-contract QuotaPolicy is IQuotaPolicy {
-    // ------------------------------------------------------------------ roles
-    /// @notice Deployer / admin. Configures quota params, allowlists and the sponsor.
+/**
+ * @title QuotaPolicy — Pharos Atlantic 0x53 sponsor policy (Track 1, cohort_08)
+ * @notice Rebuilt on the starter kit's QuotaGuardSponsorTemplate after organiser
+ *         review (13 Dec 2026). Implements Atlantic's ISponsor.willPay(PaymentContext)
+ *         (selector 0x1e0cf379) exactly, with full SponsorRegistry lifecycle wrappers.
+ *
+ * Determinism: willPay reads NO block.timestamp / block.number / blockhash and makes
+ * NO external calls. Quota is a per-account wei budget decremented by the upfront
+ * worst-case reservation (gasLimit * maxFeePerGas); there are no time windows.
+ *
+ * Parallelism: willPay writes only the sender's own remainingBudgetWei slot.
+ * Metering is via events, never a shared counter.
+ *
+ * Extensions over the template:
+ *   - Multiple allowed (target, selector) pairs instead of a single pair.
+ *   - Per-transaction upfront-cost cap in addition to the gasLimit cap.
+ *   - Batch budget grants (grant-once semantics preserved: re-grants never restore
+ *     spent quota).
+ */
+contract QuotaPolicy is ISponsor {
+    ISponsorRegistry public immutable registry;
     address public owner;
-    /// @notice The only caller allowed to debit spends (the sponsor / paymaster /
-    ///         relayer that actually pays the gas).
-    address public sponsor;
+    bool public paused;
 
-    // ------------------------------------------------------- quota parameters
-    /// @notice Length of one quota period, in seconds (owner-configurable).
-    uint256 public periodLength;
-    /// @notice Max sponsored amount per account per period, in wei of gas cost.
-    uint256 public periodCap;
-    /// @notice Max sponsored amount for a single transaction, in wei of gas cost.
-    uint256 public perTxCap;
+    uint256 public maxGasLimitPerTx;
+    uint256 public maxUpfrontCostPerTxWei;
 
-    struct AccountState {
-        bool activated;
-        uint64 activatedAt;
-        uint256 periodStart; // unix timestamp the current quota period started
-        uint256 spentInPeriod; // amount debited inside the current period
-    }
+    /// @notice allowedCall[target][selector]; selector bytes4(0) means any selector for that target.
+    mapping(address => mapping(bytes4 => bool)) public allowedCall;
 
-    mapping(address => AccountState) private _accounts;
-    /// @notice Contracts a sponsored account is allowed to call.
-    mapping(address => bool) public allowedTarget;
-    /// @notice When true for a target, only `allowedSelector` functions may be called.
-    mapping(address => bool) public selectorRestricted;
-    mapping(address => mapping(bytes4 => bool)) public allowedSelector;
+    mapping(address => uint256) public remainingBudgetWei;
+    mapping(address => bool) public granted;
 
-    // ----------------------------------------------------------------- events
-    event Activated(address indexed account, uint64 at);
-    event Sponsored(address indexed account, address indexed target, uint256 amount, uint256 remainingAfter);
-    event SponsorUpdated(address indexed oldSponsor, address indexed newSponsor);
-    event QuotaParamsUpdated(uint256 periodLength, uint256 periodCap, uint256 perTxCap);
-    event TargetAllowlistUpdated(address indexed target, bool allowed);
-    event SelectorAllowlistUpdated(address indexed target, bytes4 indexed selector, bool allowed);
-    event SelectorRestrictionUpdated(address indexed target, bool restricted);
-    event OwnershipTransferred(address indexed oldOwner, address indexed newOwner);
+    event PolicySponsored(
+        address indexed sender,
+        address indexed target,
+        bytes4 selector,
+        uint256 upfrontReservedWei,
+        uint256 remainingWei
+    );
+    event BudgetGranted(address indexed user, uint256 budgetWei);
+    event CallAllowed(address indexed target, bytes4 selector, bool allowed);
+    event Paused(bool paused);
 
-    // ----------------------------------------------------------------- errors
-    error NotOwner();
-    error NotSponsor();
+    error OnlyOwner();
     error ZeroAddress();
-    error InvalidParams();
-    error AlreadyActivated(address account);
-    error PolicyRefused(IQuotaPolicy.Refusal reason);
 
     modifier onlyOwner() {
-        if (msg.sender != owner) revert NotOwner();
+        if (msg.sender != owner) revert OnlyOwner();
         _;
     }
 
-    constructor(uint256 periodLength_, uint256 periodCap_, uint256 perTxCap_) {
-        if (periodLength_ == 0 || perTxCap_ == 0 || perTxCap_ > periodCap_) revert InvalidParams();
+    constructor(
+        address _registry,
+        address _allowedTarget,
+        bytes4 _allowedSelector,
+        uint256 _maxGasLimitPerTx,
+        uint256 _maxUpfrontCostPerTxWei
+    ) {
+        if (_registry == address(0) || _allowedTarget == address(0)) revert ZeroAddress();
+        registry = ISponsorRegistry(_registry);
         owner = msg.sender;
-        periodLength = periodLength_;
-        periodCap = periodCap_;
-        perTxCap = perTxCap_;
-        emit QuotaParamsUpdated(periodLength_, periodCap_, perTxCap_);
-    }
-
-    // ------------------------------------------------------------- activation
-    /// @notice One-time self-activation. This is the account's single self-paid
-    ///         "control" transaction; every later transaction can be sponsored.
-    function activate() external {
-        _activate(msg.sender);
-    }
-
-    /// @notice Owner-assisted activation (e.g. for accounts that cannot self-fund
-    ///         even the activation transaction).
-    function activateFor(address account) external onlyOwner {
-        _activate(account);
-    }
-
-    function _activate(address account) internal {
-        if (account == address(0)) revert ZeroAddress();
-        AccountState storage a = _accounts[account];
-        if (a.activated) revert AlreadyActivated(account);
-        a.activated = true;
-        a.activatedAt = uint64(block.timestamp);
-        a.periodStart = block.timestamp;
-        a.spentInPeriod = 0;
-        emit Activated(account, uint64(block.timestamp));
-    }
-
-    function isActivated(address account) external view returns (bool) {
-        return _accounts[account].activated;
-    }
-
-    function accountState(address account)
-        external
-        view
-        returns (bool activated, uint64 activatedAt, uint256 periodStart, uint256 spentInCurrentPeriod)
-    {
-        AccountState storage a = _accounts[account];
-        return (a.activated, a.activatedAt, a.periodStart, _spentInCurrentPeriod(a));
-    }
-
-    // -------------------------------------------------------- policy decision
-    /// @inheritdoc IQuotaPolicy
-    function willPay(address account, address target, uint256 amount, bytes calldata callData)
-        public
-        view
-        override
-        returns (bool ok, IQuotaPolicy.Refusal reason)
-    {
-        AccountState storage a = _accounts[account];
-        if (!a.activated) return (false, IQuotaPolicy.Refusal.NotActivated);
-        if (!allowedTarget[target]) return (false, IQuotaPolicy.Refusal.TargetNotAllowed);
-        if (selectorRestricted[target]) {
-            if (callData.length < 4) return (false, IQuotaPolicy.Refusal.FunctionNotAllowed);
-            bytes4 selector = bytes4(callData[:4]);
-            if (!allowedSelector[target][selector]) return (false, IQuotaPolicy.Refusal.FunctionNotAllowed);
-        }
-        if (amount > perTxCap) return (false, IQuotaPolicy.Refusal.PerTxCapExceeded);
-        if (_spentInCurrentPeriod(a) + amount > periodCap) return (false, IQuotaPolicy.Refusal.QuotaExhausted);
-        return (true, IQuotaPolicy.Refusal.None);
-    }
-
-    /// @inheritdoc IQuotaPolicy
-    function recordSpend(address account, address target, uint256 amount, bytes calldata callData) external override {
-        if (msg.sender != sponsor) revert NotSponsor();
-        (bool ok, IQuotaPolicy.Refusal reason) = willPay(account, target, amount, callData);
-        if (!ok) revert PolicyRefused(reason);
-
-        AccountState storage a = _accounts[account];
-        // Roll into a fresh period when the previous one has fully elapsed.
-        if (block.timestamp >= a.periodStart + periodLength) {
-            a.periodStart = block.timestamp;
-            a.spentInPeriod = 0;
-        }
-        a.spentInPeriod += amount;
-        emit Sponsored(account, target, amount, periodCap - a.spentInPeriod);
-    }
-
-    /// @inheritdoc IQuotaPolicy
-    function remainingQuota(address account) external view override returns (uint256) {
-        AccountState storage a = _accounts[account];
-        if (!a.activated) return 0;
-        uint256 spent = _spentInCurrentPeriod(a);
-        return spent >= periodCap ? 0 : periodCap - spent;
-    }
-
-    function _spentInCurrentPeriod(AccountState storage a) internal view returns (uint256) {
-        if (!a.activated) return 0;
-        if (block.timestamp >= a.periodStart + periodLength) return 0;
-        return a.spentInPeriod;
+        maxGasLimitPerTx = _maxGasLimitPerTx;
+        maxUpfrontCostPerTxWei = _maxUpfrontCostPerTxWei;
+        allowedCall[_allowedTarget][_allowedSelector] = true;
+        emit CallAllowed(_allowedTarget, _allowedSelector, true);
     }
 
     // ------------------------------------------------------------------ admin
-    function setSponsor(address newSponsor) external onlyOwner {
-        if (newSponsor == address(0)) revert ZeroAddress();
-        emit SponsorUpdated(sponsor, newSponsor);
-        sponsor = newSponsor;
-    }
 
-    function setQuotaParams(uint256 periodLength_, uint256 periodCap_, uint256 perTxCap_) external onlyOwner {
-        if (periodLength_ == 0 || perTxCap_ == 0 || perTxCap_ > periodCap_) revert InvalidParams();
-        periodLength = periodLength_;
-        periodCap = periodCap_;
-        perTxCap = perTxCap_;
-        emit QuotaParamsUpdated(periodLength_, periodCap_, perTxCap_);
-    }
-
-    function setTargetAllowed(address target, bool allowed) external onlyOwner {
+    function setAllowedCall(address target, bytes4 selector, bool allowed) external onlyOwner {
         if (target == address(0)) revert ZeroAddress();
-        allowedTarget[target] = allowed;
-        emit TargetAllowlistUpdated(target, allowed);
+        allowedCall[target][selector] = allowed;
+        emit CallAllowed(target, selector, allowed);
     }
 
-    function setSelectorRestricted(address target, bool restricted) external onlyOwner {
-        selectorRestricted[target] = restricted;
-        emit SelectorRestrictionUpdated(target, restricted);
+    function setCaps(uint256 _maxGasLimitPerTx, uint256 _maxUpfrontCostPerTxWei) external onlyOwner {
+        maxGasLimitPerTx = _maxGasLimitPerTx;
+        maxUpfrontCostPerTxWei = _maxUpfrontCostPerTxWei;
     }
 
-    function setSelectorAllowed(address target, bytes4 selector, bool allowed) external onlyOwner {
-        allowedSelector[target][selector] = allowed;
-        emit SelectorAllowlistUpdated(target, selector, allowed);
+    function setPaused(bool _paused) external onlyOwner {
+        paused = _paused;
+        emit Paused(_paused);
     }
 
-    function transferOwnership(address newOwner) external onlyOwner {
-        if (newOwner == address(0)) revert ZeroAddress();
-        emit OwnershipTransferred(owner, newOwner);
-        owner = newOwner;
+    /// @notice Grants a budget once per account. Re-running a grant does not restore spent quota.
+    function grantBudget(address user, uint256 budgetWei) external onlyOwner {
+        _grant(user, budgetWei);
+    }
+
+    function grantBudgetBatch(address[] calldata users, uint256 budgetWei) external onlyOwner {
+        for (uint256 i = 0; i < users.length; ++i) {
+            _grant(users[i], budgetWei);
+        }
+    }
+
+    function _grant(address user, uint256 budgetWei) internal {
+        if (granted[user]) return;
+        granted[user] = true;
+        remainingBudgetWei[user] = budgetWei;
+        emit BudgetGranted(user, budgetWei);
+    }
+
+    // ------------------------------------------------- SponsorRegistry lifecycle
+
+    /// @notice Set the gas-price cap before locking funds. Raising it also raises the water level.
+    function setMaxGasPrice(uint256 priceWei) external onlyOwner {
+        registry.setMaxGasPrice(priceWei);
+    }
+
+    function maxGasPrice() external view returns (uint256) {
+        return registry.maxGasPriceOf(address(this));
+    }
+
+    /// @notice Lock PROS for this payer in the SponsorRegistry.
+    function lockFor() external payable onlyOwner {
+        registry.lockFor{value: msg.value}(address(this));
+    }
+
+    /// @notice Lock any PROS balance already held by this contract.
+    function lockBalance() external onlyOwner {
+        registry.lockFor{value: address(this).balance}(address(this));
+    }
+
+    function lockedBalance() external view returns (uint256) {
+        return registry.lockedBalanceOf(address(this));
+    }
+
+    /// @notice Begin full exit. `amount` must equal the entire locked balance;
+    ///         sponsorship stops while the exit is pending.
+    function withdraw(uint256 amount) external onlyOwner {
+        registry.withdraw(amount);
+    }
+
+    /// @notice Claim the exited balance after the registry withdraw delay.
+    ///         Funds land in this contract; sweep with `sweep`.
+    function claim() external onlyOwner {
+        registry.claim();
+    }
+
+    function withdrawal() external view returns (uint256 amount, uint256 readyBlock) {
+        return registry.withdrawalOf(address(this));
+    }
+
+    function sweep(address to) external onlyOwner {
+        if (to == address(0)) revert ZeroAddress();
+        (bool ok,) = to.call{value: address(this).balance}("");
+        require(ok, "sweep failed");
+    }
+
+    receive() external payable {}
+
+    // ------------------------------------------------------------------ policy
+
+    /// @inheritdoc ISponsor
+    /// @dev Deterministic: no block.* reads, no external calls. Declines return
+    ///      `false` (never revert) so eth_call previews show the decision.
+    function willPay(PaymentContext calldata ctx) external override returns (bool) {
+        if (paused) return false;
+
+        // The native frame calls as the recovered sender. Direct callers can only debit themselves.
+        if (ctx.sender != msg.sender) return false;
+
+        // Single-call, zero-value, (target, selector) allowlist — anti call-tampering.
+        if (ctx.calls.length != 1) return false;
+        Call calldata c = ctx.calls[0];
+        if (c.value != 0 || c.data.length < 4) return false;
+        bytes4 sel = bytes4(c.data[:4]);
+        if (!allowedCall[c.to][sel] && !allowedCall[c.to][bytes4(0)]) return false;
+
+        // Anti gasLimit griefing: cap the declared gas limit.
+        if (ctx.gasLimit > maxGasLimitPerTx) return false;
+
+        // Per-account budget: reserve the upfront worst case gasLimit * maxFeePerGas.
+        uint256 upfrontCost = uint256(ctx.gasLimit) * ctx.maxFeePerGas;
+        if (upfrontCost > maxUpfrontCostPerTxWei) return false;
+        uint256 avail = remainingBudgetWei[msg.sender];
+        if (avail == 0 || avail < upfrontCost) return false;
+
+        unchecked {
+            remainingBudgetWei[msg.sender] = avail - upfrontCost;
+        }
+
+        emit PolicySponsored(msg.sender, c.to, sel, upfrontCost, remainingBudgetWei[msg.sender]);
+        return true;
     }
 }

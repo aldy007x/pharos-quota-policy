@@ -58,3 +58,40 @@ npm run challenge:01 -- --broadcast
 npm run challenge:02 -- --broadcast
 ./lab proof-pack      # secret scan + boundary summary
 ```
+
+## QuotaPolicy v2 — rebuilt on ISponsor / QuotaGuardSponsorTemplate (14 Dec 2026)
+
+After organiser review, QuotaPolicy was rebuilt to act as a real Atlantic 0x53 payer:
+
+1. Implements `ISponsor.willPay(PaymentContext)` (selector `0x1e0cf379`) exactly —
+   the custom 4-arg willPay + external recordSpend are gone.
+2. Fully deterministic: no `block.timestamp` / `block.number` / `blockhash`, no
+   external calls in willPay. Quota is a per-account wei budget debited by the
+   upfront reservation `gasLimit * maxFeePerGas`.
+3. Full SponsorRegistry lifecycle wrappers: `setMaxGasPrice`, `lockFor`,
+   `lockBalance`, `lockedBalance`, `withdraw`, `claim`, `withdrawal`, `receive()`.
+
+Extensions over the template: multiple allowed (target, selector) pairs,
+per-transaction upfront-cost cap, batch grants with grant-once semantics.
+Tests: 14/14 passing (`forge test`), incl. budget debit, boundary decline at
+exhaustion and 1-wei-short, spoof decline, tamper declines, determinism across
+time/block warps, and full lifecycle against a mock registry.
+
+### Deployment (Atlantic, chainID 688689)
+
+- **QuotaPolicy: `0xcd3554020e6d2ebb9172978e5c103055977594ab`**
+  https://atlantic.pharosscan.xyz/address/0xcd3554020e6d2ebb9172978e5c103055977594ab
+- Deploy tx: https://atlantic.pharosscan.xyz/tx/0xfcdf030c99ed68510464e6871dd685c0e31b80759f5c77c63a2f01a2ddde9fc8
+- Constructor: registry `0x6971878d08a820dcd2ac83a879752788ade4f6c5`,
+  allowed target ReferenceApp `0x8C8bd92385A2945b1C9Dc3e6E33b4b24E09c0983`,
+  selector `0xa444f5e9`, maxGasLimitPerTx 200,000, maxUpfrontCostPerTx 0.01 PROS
+- `setMaxGasPrice(10 gwei)` tx: https://atlantic.pharosscan.xyz/tx/0x465189f71822566a863b0857744920ed25a451d873d4a0d528a778276b34d20a
+  (verified on-chain: `maxGasPrice() == 10000000000`)
+- `grantBudget(Account B, 0.005 PROS)` tx: https://atlantic.pharosscan.xyz/tx/0x3cbc4cb4492b40ac6e8236260b42bc33b928074c5af2686271e7707aae224f57
+- `lockFor()` 0.002 PROS lifecycle proof tx: https://atlantic.pharosscan.xyz/tx/0xe8f71274ab70d4c50be80c6231609cf8685285a9bc884b15d496e11c04818a6c
+  (verified: `lockedBalance() == 0.002 PROS`)
+
+Note: pack balances (~0.02 PROS/account) cannot reach the registry water level
+(~200 PROS at a 10 gwei cap), so live sponsorship through this payer awaits
+Track 1 funding/allowlist. The Step 2 ChallengeSponsor proofs above remain the
+on-chain quota-protection evidence in the meantime.

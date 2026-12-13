@@ -1,240 +1,200 @@
-// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.26;
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity ^0.8.20;
 
 import {Test} from "forge-std/Test.sol";
 import {QuotaPolicy} from "../src/QuotaPolicy.sol";
-import {IQuotaPolicy} from "../src/IQuotaPolicy.sol";
+import {ISponsor} from "../src/ISponsor.sol";
+
+contract MockRegistry {
+    mapping(address => uint256) public locked;
+    mapping(address => uint256) public cap;
+    mapping(address => uint256) public wdAmount;
+    mapping(address => uint256) public wdReady;
+
+    function lock() external payable { locked[msg.sender] += msg.value; }
+    function lockFor(address s) external payable { locked[s] += msg.value; }
+    function lockedBalanceOf(address s) external view returns (uint256) { return locked[s]; }
+    function setMaxGasPrice(uint256 p) external { cap[msg.sender] = p; }
+    function maxGasPriceOf(address s) external view returns (uint256) { return cap[s]; }
+    function withdraw(uint256 amount) external {
+        require(amount == locked[msg.sender], "full exit only");
+        locked[msg.sender] = 0;
+        wdAmount[msg.sender] = amount;
+        wdReady[msg.sender] = block.number + 256;
+    }
+    function claim() external {
+        require(block.number >= wdReady[msg.sender], "too early");
+        uint256 a = wdAmount[msg.sender];
+        wdAmount[msg.sender] = 0;
+        (bool ok,) = msg.sender.call{value: a}("");
+        require(ok);
+    }
+    function withdrawalOf(address s) external view returns (uint256, uint256) {
+        return (wdAmount[s], wdReady[s]);
+    }
+    function getWithdrawDelayBlocks() external pure returns (uint256) { return 256; }
+    receive() external payable {}
+}
 
 contract QuotaPolicyTest is Test {
-    uint256 internal constant PERIOD = 1 days;
-    uint256 internal constant PERIOD_CAP = 1_000;
-    uint256 internal constant PER_TX_CAP = 100;
+    MockRegistry registry;
+    QuotaPolicy policy;
+    address target = address(0xBEEF);
+    bytes4 sel = bytes4(0xa444f5e9);
+    address alice = address(0xA11CE);
+    address bob = address(0xB0B);
 
-    QuotaPolicy internal policy;
-    address internal sponsor = makeAddr("sponsor");
-    address internal accountB = makeAddr("accountB");
-    address internal stranger = makeAddr("stranger");
-    address internal target = makeAddr("target");
-    address internal otherTarget = makeAddr("otherTarget");
+    uint256 constant MAX_GAS = 200_000;
+    uint256 constant MAX_UPFRONT = 0.01 ether;
+
+    receive() external payable {}
 
     function setUp() public {
-        policy = new QuotaPolicy(PERIOD, PERIOD_CAP, PER_TX_CAP);
-        policy.setSponsor(sponsor);
-        policy.setTargetAllowed(target, true);
+        registry = new MockRegistry();
+        policy = new QuotaPolicy(address(registry), target, sel, MAX_GAS, MAX_UPFRONT);
+        policy.grantBudget(alice, 0.005 ether);
     }
 
-    // ------------------------------------------------------------ activation
-    function test_ActivateOnce() public {
-        assertFalse(policy.isActivated(accountB));
-        assertEq(policy.remainingQuota(accountB), 0);
-
-        vm.prank(accountB);
-        policy.activate();
-
-        assertTrue(policy.isActivated(accountB));
-        assertEq(policy.remainingQuota(accountB), PERIOD_CAP);
+    function _ctx(address sender, address to, bytes4 s, uint64 gasLimit, uint256 fee)
+        internal
+        pure
+        returns (ISponsor.PaymentContext memory ctx)
+    {
+        ISponsor.Call[] memory calls = new ISponsor.Call[](1);
+        calls[0] = ISponsor.Call({to: to, value: 0, data: abi.encodePacked(s, uint256(1))});
+        ctx = ISponsor.PaymentContext({
+            chainId: 688689,
+            sender: sender,
+            nonce: 0,
+            gasLimit: gasLimit,
+            maxFeePerGas: fee,
+            effectivePriorityFeePerGas: 0,
+            calls: calls,
+            payerData: ""
+        });
     }
 
-    function test_ActivateTwiceReverts() public {
-        vm.startPrank(accountB);
-        policy.activate();
-        vm.expectRevert(abi.encodeWithSelector(QuotaPolicy.AlreadyActivated.selector, accountB));
-        policy.activate();
-        vm.stopPrank();
+    function test_selectorIsAtlantic() public {
+        assertEq(ISponsor.willPay.selector, bytes4(0x1e0cf379));
     }
 
-    function test_UnactivatedIsRefused() public {
-        (bool ok, IQuotaPolicy.Refusal reason) = policy.willPay(accountB, target, 10, "");
-        assertFalse(ok);
-        assertEq(uint256(reason), uint256(IQuotaPolicy.Refusal.NotActivated));
-
-        vm.prank(sponsor);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                QuotaPolicy.PolicyRefused.selector, IQuotaPolicy.Refusal.NotActivated
-            )
-        );
-        policy.recordSpend(accountB, target, 10, "");
-    }
-
-    // ------------------------------------------------------------ happy path
-    function test_SpendWithinQuota() public {
-        vm.prank(accountB);
-        policy.activate();
-
-        vm.startPrank(sponsor);
-        policy.recordSpend(accountB, target, 60, "");
-        assertEq(policy.remainingQuota(accountB), PERIOD_CAP - 60);
-
-        policy.recordSpend(accountB, target, 40, "");
-        assertEq(policy.remainingQuota(accountB), PERIOD_CAP - 100);
-        vm.stopPrank();
-
-        (bool ok, IQuotaPolicy.Refusal reason) = policy.willPay(accountB, target, 100, "");
+    function test_approvesWithinBudgetAndDebits() public {
+        vm.prank(alice);
+        bool ok = policy.willPay(_ctx(alice, target, sel, 100_000, 2 gwei));
         assertTrue(ok);
-        assertEq(uint256(reason), uint256(IQuotaPolicy.Refusal.None));
+        assertEq(policy.remainingBudgetWei(alice), 0.005 ether - 100_000 * 2 gwei);
     }
 
-    // -------------------------------------------------------------- boundary
-    function test_SpendExactlyToCapThenRefused() public {
-        vm.prank(accountB);
-        policy.activate();
-
-        // 10 spends of exactly the per-tx cap land exactly on the period cap:
-        // every one of them, including the last, must succeed.
-        vm.startPrank(sponsor);
-        for (uint256 i = 0; i < PERIOD_CAP / PER_TX_CAP; i++) {
-            policy.recordSpend(accountB, target, PER_TX_CAP, "");
-        }
-        vm.stopPrank();
-        assertEq(policy.remainingQuota(accountB), 0);
-
-        // The next single wei crosses the boundary and must be refused.
-        (bool ok, IQuotaPolicy.Refusal reason) = policy.willPay(accountB, target, 1, "");
-        assertFalse(ok);
-        assertEq(uint256(reason), uint256(IQuotaPolicy.Refusal.QuotaExhausted));
-
-        vm.prank(sponsor);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                QuotaPolicy.PolicyRefused.selector, IQuotaPolicy.Refusal.QuotaExhausted
-            )
-        );
-        policy.recordSpend(accountB, target, 1, "");
+    function test_boundaryDeclineWhenBudgetExhausted() public {
+        // Spend exactly the budget: 0.005 ether = 200k gas * 25 gwei, capped upfront 0.01 ok
+        vm.prank(alice);
+        assertTrue(policy.willPay(_ctx(alice, target, sel, 200_000, 25 gwei)));
+        assertEq(policy.remainingBudgetWei(alice), 0);
+        vm.prank(alice);
+        assertFalse(policy.willPay(_ctx(alice, target, sel, 100_000, 2 gwei)));
     }
 
-    function test_SpendCrossingCapInOneTxRefused() public {
-        vm.prank(accountB);
-        policy.activate();
-
-        vm.startPrank(sponsor);
-        for (uint256 i = 0; i < 9; i++) {
-            policy.recordSpend(accountB, target, PER_TX_CAP, ""); // 900 spent, 100 left
-        }
-        vm.stopPrank();
-
-        // 100 fits exactly; 101 would cross the period cap and is also above the
-        // per-tx cap, so the per-tx refusal fires first.
-        (bool ok, IQuotaPolicy.Refusal reason) = policy.willPay(accountB, target, 101, "");
-        assertFalse(ok);
-        assertEq(uint256(reason), uint256(IQuotaPolicy.Refusal.PerTxCapExceeded));
+    function test_boundaryDeclineOneWeiShort() public {
+        policy.grantBudget(bob, 100_000 * 2 gwei - 1);
+        vm.prank(bob);
+        assertFalse(policy.willPay(_ctx(bob, target, sel, 100_000, 2 gwei)));
     }
 
-    // -------------------------------------------------------------- per-tx cap
-    function test_PerTxCapRefusal() public {
-        vm.prank(accountB);
-        policy.activate();
-
-        (bool ok, IQuotaPolicy.Refusal reason) = policy.willPay(accountB, target, PER_TX_CAP + 1, "");
-        assertFalse(ok);
-        assertEq(uint256(reason), uint256(IQuotaPolicy.Refusal.PerTxCapExceeded));
-
-        vm.prank(sponsor);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                QuotaPolicy.PolicyRefused.selector, IQuotaPolicy.Refusal.PerTxCapExceeded
-            )
-        );
-        policy.recordSpend(accountB, target, PER_TX_CAP + 1, "");
+    function test_spoofDecline() public {
+        // bob describes alice as sender -> declined; alice's budget untouched
+        vm.prank(bob);
+        assertFalse(policy.willPay(_ctx(alice, target, sel, 100_000, 2 gwei)));
+        assertEq(policy.remainingBudgetWei(alice), 0.005 ether);
     }
 
-    // -------------------------------------------------------------- allowlist
-    function test_NonAllowlistedTargetRefused() public {
-        vm.prank(accountB);
-        policy.activate();
-
-        (bool ok, IQuotaPolicy.Refusal reason) = policy.willPay(accountB, otherTarget, 10, "");
-        assertFalse(ok);
-        assertEq(uint256(reason), uint256(IQuotaPolicy.Refusal.TargetNotAllowed));
-
-        vm.prank(sponsor);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                QuotaPolicy.PolicyRefused.selector, IQuotaPolicy.Refusal.TargetNotAllowed
-            )
-        );
-        policy.recordSpend(accountB, otherTarget, 10, "");
-    }
-
-    function test_SelectorRestriction() public {
-        vm.prank(accountB);
-        policy.activate();
-
-        bytes4 goodSelector = bytes4(0x12345678);
-        bytes memory goodCall = abi.encodePacked(goodSelector, uint256(1));
-        bytes memory badCall = abi.encodePacked(bytes4(0xdeadbeef), uint256(1));
-
-        policy.setSelectorRestricted(target, true);
-        policy.setSelectorAllowed(target, goodSelector, true);
-
-        (bool okGood,) = policy.willPay(accountB, target, 10, goodCall);
-        assertTrue(okGood);
-
-        (bool okBad, IQuotaPolicy.Refusal badReason) = policy.willPay(accountB, target, 10, badCall);
-        assertFalse(okBad);
-        assertEq(uint256(badReason), uint256(IQuotaPolicy.Refusal.FunctionNotAllowed));
-
-        // Empty calldata carries no selector and is refused on a restricted target.
-        (bool okEmpty, IQuotaPolicy.Refusal emptyReason) = policy.willPay(accountB, target, 10, "");
-        assertFalse(okEmpty);
-        assertEq(uint256(emptyReason), uint256(IQuotaPolicy.Refusal.FunctionNotAllowed));
-    }
-
-    // ---------------------------------------------------------- period rollover
-    function test_PeriodRolloverRestoresQuota() public {
-        vm.prank(accountB);
-        policy.activate();
-
-        vm.startPrank(sponsor);
-        for (uint256 i = 0; i < PERIOD_CAP / PER_TX_CAP; i++) {
-            policy.recordSpend(accountB, target, PER_TX_CAP, "");
-        }
-        vm.stopPrank();
-        assertEq(policy.remainingQuota(accountB), 0);
-
-        // One second before the period ends the quota is still exhausted.
-        vm.warp(block.timestamp + PERIOD - 1);
-        assertEq(policy.remainingQuota(accountB), 0);
-        (bool okBefore,) = policy.willPay(accountB, target, 1, "");
-        assertFalse(okBefore);
-
-        // After the period fully elapses, the full quota is available again and
-        // a new spend starts a fresh period.
-        vm.warp(block.timestamp + 1);
-        assertEq(policy.remainingQuota(accountB), PERIOD_CAP);
-        (bool okAfter,) = policy.willPay(accountB, target, PER_TX_CAP, "");
-        assertTrue(okAfter);
-
-        vm.prank(sponsor);
-        policy.recordSpend(accountB, target, PER_TX_CAP, "");
-        assertEq(policy.remainingQuota(accountB), PERIOD_CAP - PER_TX_CAP);
-    }
-
-    // -------------------------------------------------------------- access control
-    function test_OnlySponsorCanRecordSpend() public {
-        vm.prank(accountB);
-        policy.activate();
-
-        vm.prank(stranger);
-        vm.expectRevert(QuotaPolicy.NotSponsor.selector);
-        policy.recordSpend(accountB, target, 10, "");
-    }
-
-    function test_OnlyOwnerCanAdmin() public {
-        vm.startPrank(stranger);
-        vm.expectRevert(QuotaPolicy.NotOwner.selector);
-        policy.setSponsor(stranger);
-        vm.expectRevert(QuotaPolicy.NotOwner.selector);
-        policy.setTargetAllowed(otherTarget, true);
-        vm.expectRevert(QuotaPolicy.NotOwner.selector);
-        policy.setQuotaParams(PERIOD, PERIOD_CAP, PER_TX_CAP);
+    function test_tamperDeclines() public {
+        vm.startPrank(alice);
+        assertFalse(policy.willPay(_ctx(alice, address(0xDEAD), sel, 100_000, 2 gwei))); // wrong target
+        assertFalse(policy.willPay(_ctx(alice, target, bytes4(0xdeadbeef), 100_000, 2 gwei))); // wrong selector
+        assertFalse(policy.willPay(_ctx(alice, target, sel, 200_001, 2 gwei))); // gasLimit griefing
         vm.stopPrank();
     }
 
-    function test_OwnerCanRetuneQuota() public {
-        policy.setQuotaParams(7 days, 5_000, 250);
-        assertEq(policy.periodLength(), 7 days);
-        assertEq(policy.periodCap(), 5_000);
-        assertEq(policy.perTxCap(), 250);
+    function test_valueAndMultiCallDecline() public {
+        ISponsor.PaymentContext memory ctx = _ctx(alice, target, sel, 100_000, 2 gwei);
+        ctx.calls[0].value = 1;
+        vm.prank(alice);
+        assertFalse(policy.willPay(ctx));
+
+        ISponsor.Call[] memory two = new ISponsor.Call[](2);
+        two[0] = ctx.calls[0];
+        two[0].value = 0;
+        two[1] = two[0];
+        ctx.calls = two;
+        vm.prank(alice);
+        assertFalse(policy.willPay(ctx));
+    }
+
+    function test_ungrantedDecline() public {
+        vm.prank(bob);
+        assertFalse(policy.willPay(_ctx(bob, target, sel, 100_000, 2 gwei)));
+    }
+
+    function test_regrantDoesNotRestore() public {
+        vm.prank(alice);
+        assertTrue(policy.willPay(_ctx(alice, target, sel, 100_000, 2 gwei)));
+        policy.grantBudget(alice, 1 ether);
+        assertEq(policy.remainingBudgetWei(alice), 0.005 ether - 100_000 * 2 gwei);
+    }
+
+    function test_pausedDeclines() public {
+        policy.setPaused(true);
+        vm.prank(alice);
+        assertFalse(policy.willPay(_ctx(alice, target, sel, 100_000, 2 gwei)));
+    }
+
+    function test_deterministicAcrossTimeAndBlock() public {
+        vm.prank(alice);
+        assertTrue(policy.willPay(_ctx(alice, target, sel, 100_000, 2 gwei)));
+        vm.warp(block.timestamp + 365 days);
+        vm.roll(block.number + 1_000_000);
+        vm.prank(alice);
+        assertTrue(policy.willPay(_ctx(alice, target, sel, 100_000, 2 gwei)));
+        assertEq(policy.remainingBudgetWei(alice), 0.005 ether - 2 * (100_000 * 2 gwei));
+    }
+
+    function test_lifecycleWrappers() public {
+        policy.setMaxGasPrice(10 gwei);
+        assertEq(policy.maxGasPrice(), 10 gwei);
+
+        vm.deal(address(this), 1 ether);
+        policy.lockFor{value: 0.5 ether}();
+        assertEq(policy.lockedBalance(), 0.5 ether);
+
+        policy.withdraw(0.5 ether);
+        (uint256 amt, uint256 ready) = policy.withdrawal();
+        assertEq(amt, 0.5 ether);
+        assertGt(ready, block.number);
+
+        vm.roll(ready);
+        policy.claim();
+        assertEq(address(policy).balance, 0.5 ether);
+
+        policy.sweep(address(this));
+        assertEq(address(policy).balance, 0);
+    }
+
+    function test_receiveAndLockBalance() public {
+        vm.deal(address(this), 1 ether);
+        (bool ok,) = address(policy).call{value: 0.25 ether}("");
+        assertTrue(ok);
+        policy.lockBalance();
+        assertEq(policy.lockedBalance(), 0.25 ether);
+    }
+
+    function test_onlyOwnerAdmin() public {
+        vm.startPrank(bob);
+        vm.expectRevert(QuotaPolicy.OnlyOwner.selector);
+        policy.setMaxGasPrice(1);
+        vm.expectRevert(QuotaPolicy.OnlyOwner.selector);
+        policy.grantBudget(bob, 1 ether);
+        vm.expectRevert(QuotaPolicy.OnlyOwner.selector);
+        policy.withdraw(0);
+        vm.stopPrank();
     }
 }
