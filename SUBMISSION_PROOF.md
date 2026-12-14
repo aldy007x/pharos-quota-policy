@@ -41,17 +41,17 @@ pays and quota is consumed (A remaining 0.02 → 0.0185 PROS):
 
 ## QuotaPolicy (the deliverable)
 
-Reusable willPay policy contract: one-time activation, per-account period
-quota, per-transaction cap, target/selector allowlists. Boundary behaviour:
-a spend landing exactly on the period cap succeeds; the next wei is refused
-(`QuotaExhausted`). Foundry tests 13/13 passing — see `test/` and `PROOF.md`.
-Track 1 funding requested from the organizers (sponsor deployment follows
-funding approval; on-chain requirement met against ChallengeSponsor above).
+Reusable ISponsor willPay payer (v2 below): per-account wei budgets debited
+by upfront reservation, per-transaction caps, (target, selector) allowlists,
+full SponsorRegistry lifecycle. Boundary: a reservation landing exactly on
+the remaining budget succeeds; 1 wei short is declined. Foundry tests
+14/14 passing. Deployed, organiser-audited, funded with 205.002 PROS locked,
+and proven live end-to-end — see v2 section below.
 
 ## Reproduction
 
 ```bash
-forge test            # 13/13 QuotaPolicy tests
+forge test            # 14/14 QuotaPolicy tests
 # Step 2 quota exercises (starter kit v0.20.0, own A/B/C keys in .env):
 ./lab preflight
 npm run challenge:01 -- --broadcast
@@ -91,7 +91,28 @@ time/block warps, and full lifecycle against a mock registry.
 - `lockFor()` 0.002 PROS lifecycle proof tx: https://atlantic.pharosscan.xyz/tx/0xe8f71274ab70d4c50be80c6231609cf8685285a9bc884b15d496e11c04818a6c
   (verified: `lockedBalance() == 0.002 PROS`)
 
-Note: pack balances (~0.02 PROS/account) cannot reach the registry water level
-(~200 PROS at a 10 gwei cap), so live sponsorship through this payer awaits
-Track 1 funding/allowlist. The Step 2 ChallengeSponsor proofs above remain the
-on-chain quota-protection evidence in the meantime.
+### Organiser audit + funding (14 Dec 2026)
+
+QuotaPolicy (commit 6fc69bf) passed the Pharos team's source and
+deployed-bytecode audit. The organisers locked **205.002 PROS** into
+SponsorRegistry for this payer at the 10 gwei cap:
+
+- Lock tx: https://atlantic.pharosscan.xyz/tx/0x7bb3b27da1402343b1340a4f28212797e2e66dcb5e517ae53a8d76f82a729edd
+- Verified on-chain: `lockedBalanceOf(payer) == 205.002 PROS`,
+  `maxGasPriceOf(payer) == 10 gwei`, no withdrawal pending.
+- Vault stays locked until judging finishes; remaining PROS then returns
+  to the Event Treasury.
+
+### Live sponsored proof through QuotaPolicy itself (14 Dec 2026)
+
+Type-0x53 transactions naming QuotaPolicy as payer, target ReferenceApp
+`run(1)`, gasLimit 150,000, maxFeePerGas 10 gwei, previewed with `willPay`
+eth_call first (B: true, C: false):
+
+- **Account B control — SUCCESS, paid by QuotaPolicy:** status 1,
+  gasUsed 40,645, **sender balance delta 0**, B budget 0.005 → 0.0035 PROS
+  (upfront reservation 150,000 × 10 gwei = 0.0015 PROS):
+  https://atlantic.pharosscan.xyz/tx/0x0050cd6f83c3bc2504ba9a4f32090ad415c228d984151407a1ca3e28aff92616
+- **Account C boundary — DECLINED (zero budget):** status 0, gasUsed 34,586,
+  sender paid 0.000034586 PROS, budget unchanged:
+  https://atlantic.pharosscan.xyz/tx/0xf53156001fde26f9dbb98a72e10c118a1eb753b1ac2e36c32c371ef998435587
